@@ -1,142 +1,120 @@
 #import "FDSandbox.h"
-#import "worse_query.h"
-#include <dlfcn.h>
-#include <xpc/xpc.h>
+#import "Hotd0gShim.h"
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 
-static NSString *const kDefaultGroup = @"group.com.34306.forceDuo";
 static NSMutableString *gDiag;
-NSString *FDLastGrantDiagnostic(void) { return gDiag ? [gDiag copy] : @""; }
-#define DIAG(...) do { if (!gDiag) gDiag = [NSMutableString string]; [gDiag appendFormat:__VA_ARGS__]; } while (0)
+static NSString *const kDiagLock = @"FDDiagLock";
 
-#pragma mark - Entitlements
-
-static id copyEntitlement(NSString *key) {
-    void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
-    if (!security) return nil;
-    typedef void *(*create_fn)(CFAllocatorRef);
-    typedef CFTypeRef (*copy_fn)(void *, CFStringRef, CFErrorRef *);
-    create_fn createTask = (create_fn)dlsym(security, "SecTaskCreateFromSelf");
-    copy_fn copyValue = (copy_fn)dlsym(security, "SecTaskCopyValueForEntitlement");
-    id value = nil;
-    if (createTask && copyValue) {
-        void *task = createTask(kCFAllocatorDefault);
-        if (task) {
-            CFTypeRef raw = copyValue(task, (__bridge CFStringRef)key, NULL);
-            value = CFBridgingRelease(raw);
-            CFRelease(task);
+static void appendDiag(NSString *line) {
+    @synchronized (kDiagLock) {
+        if (!gDiag) gDiag = [NSMutableString string];
+        if (gDiag.length > 32768) {
+            [gDiag deleteCharactersInRange:NSMakeRange(0, gDiag.length - 16384)];
         }
+        [gDiag appendFormat:@"%@\n", line ?: @""];
     }
-    dlclose(security);
-    return value;
 }
 
-NSArray<NSString *> *FDEntitledAppGroups(void) {
-    id value = copyEntitlement(@"com.apple.security.application-groups");
-    NSMutableArray *groups = [NSMutableArray array];
-    if ([value isKindOfClass:NSString.class]) [groups addObject:value];
-    if ([value isKindOfClass:NSArray.class])
-        for (id item in value) if ([item isKindOfClass:NSString.class]) [groups addObject:item];
-    return groups;
+NSString *FDLastGrantDiagnostic(void) {
+    @synchronized (kDiagLock) {
+        return gDiag ? [gDiag copy] : @"";
+    }
 }
 
-NSString *FDResolvedAppGroup(void) {
-    static NSString *resolved;
+static void ensureLoggerInstalled(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        if ([NSProcessInfo.processInfo.arguments containsObject:@"--fd-nogroup"]) return; // test the fallback
-        NSMutableArray<NSString *> *ordered = [NSMutableArray array];
-        NSArray<NSString *> *entitled = FDEntitledAppGroups();
-        // Prefer our own group (possibly renamed by the signer), then anything else entitled.
-        for (NSString *g in entitled)
-            if ([g rangeOfString:@"forceDuo" options:NSCaseInsensitiveSearch].location != NSNotFound) [ordered addObject:g];
-        for (NSString *g in entitled) if (![ordered containsObject:g]) [ordered addObject:g];
-        if (![ordered containsObject:kDefaultGroup]) [ordered addObject:kDefaultGroup];
-        NSFileManager *files = NSFileManager.defaultManager;
-        for (NSString *g in ordered) {
-            if ([files containerURLForSecurityApplicationGroupIdentifier:g]) { resolved = g; break; }
-        }
+        hd_set_logger(^(NSString *line) {
+            appendDiag(line);
+        });
     });
-    return resolved;
 }
 
-#pragma mark - Public
+static NSString *canonicalPath(NSString *path) {
+    NSString *std = [path stringByStandardizingPath] ?: path ?: @"";
+    if ([std hasPrefix:@"/var/"]) return [@"/private" stringByAppendingString:std];
+    return std;
+}
 
-// Only a sandbox denial (EPERM) means the token did not help; EACCES is ordinary
-// file permissions, which a token never changes.
+// Only a sandbox denial (EPERM) or missing target (ENOENT) means the token did not help;
+// EACCES is ordinary file permissions, which a token never changes.
 static BOOL grantOpens(NSString *path) {
     int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) { close(fd); return YES; }
-    return errno != EPERM;
+    return errno != EPERM && errno != ENOENT;
 }
 
-static NSString *describe(int64_t code) {
-    switch (code) {
-        case -1: return @"consume failed";        // group resolved, so -1 comes from sandbox_extension_consume
-        case -2: return @"API missing";
-        case -3: return @"query create failed";
-        case -4: return @"symlink failed";
-        case -5: return @"query rejected";
-        case -6: return @"no token";
-        case -8: return @"token does not open target";
-        case -255: return @"target missing";
-        default: return [NSString stringWithFormat:@"%lld", code];
-    }
-}
-
-// One query: the token must be issued, consumed, and actually open the target.
-static int64_t tryGrant(NSString *path, NSString *group, BOOL alt) {
-    int64_t handle = worse_query(path, group, alt, false);
-    if (handle >= 0 && !grantOpens(path)) {
-        worse_query_release(handle);
-        handle = -8;
-    }
-    return handle;
+void FDReleaseAccess(int64_t handle) {
+    hd_release(handle);
 }
 
 int64_t FDGrantAccess(NSString *path, NSString **method) {
-    NSString *group = FDResolvedAppGroup();
-    if (!group) {
-        DIAG(@"no usable App Group (entitled: %@)\n", [FDEntitledAppGroups() componentsJoinedByString:@", "]);
-        if (method) *method = @"no-app-group";
+    ensureLoggerInstalled();
+    NSString *target = canonicalPath(path);
+    if (!target.length) {
+        if (method) *method = @"empty path";
         return -1;
     }
-    // worse_query needs an existing target; a dangling Caches link only wastes a query.
-    struct stat st;
-    if (lstat(path.fileSystemRepresentation, &st) != 0 && errno == ENOENT) {
-        if (method) *method = describe(-255);
-        return -255;
+
+    NSDictionary *conn = hd_connect();
+    if (![conn[@"ok"] boolValue]) {
+        NSString *err = conn[@"error"] ?: @"VoiceShortcuts XPC connect failed";
+        if (method) *method = err;
+        appendDiag([NSString stringWithFormat:@"hotd0g connect failed: %@", err]);
+        return -1;
     }
-    // The flag set that works is remembered for the run (iOS 27 usually wants the standard set).
-    static int preferAlt = -1;
-    static NSString *preferGroup;
-    NSMutableArray<NSString *> *groups = [NSMutableArray arrayWithObject:preferGroup ?: group];
-    NSFileManager *files = NSFileManager.defaultManager;
-    for (NSString *g in FDEntitledAppGroups())
-        if (![groups containsObject:g] && [files containerURLForSecurityApplicationGroupIdentifier:g]) [groups addObject:g];
 
     NSMutableArray<NSString *> *attempts = [NSMutableArray array];
-    BOOL altFirst = preferAlt >= 0 ? (BOOL)preferAlt : NO;
-    for (NSString *g in groups) {
-        for (int pass = 0; pass < 2; ++pass) {
-            BOOL alt = pass == 0 ? altFirst : !altFirst;
-            int64_t handle = tryGrant(path, g, alt);
-            if (handle >= 0) {
-                preferAlt = alt;
-                preferGroup = g;
-                if (method) *method = [NSString stringWithFormat:@"%@%@%@", alt ? @"alt flags" : @"std flags",
-                                       attempts.count ? @" after " : @"", [attempts componentsJoinedByString:@", "]];
-                return handle;
-            }
-            [attempts addObject:[NSString stringWithFormat:@"%@ %@: %@", g == group ? @"group" : g,
-                                 alt ? @"alt" : @"std", describe(handle)]];
-            if (handle == -2) break;
+    BOOL carrierMissing = NO;
+
+    BOOL isPhotosScope =
+        [target isEqualToString:@"/private/var/mobile/Media"] ||
+        [target hasPrefix:@"/private/var/mobile/Media/"] ||
+        [target hasPrefix:@"/private/var/mobile/Containers/"];
+
+    if (isPhotosScope) {
+        NSDictionary *res = hd_photos_grant(target);
+        int64_t handle = [res[@"handle"] longLongValue];
+        if ([res[@"ok"] boolValue] && handle >= 0 && grantOpens(target)) {
+            if (method) *method = [NSString stringWithFormat:@"hotd0g photos (%@)", res[@"tokenClass"] ?: @"?"];
+            return handle;
         }
-        if (attempts.count >= 6) break;  // a few groups are plenty; every query swaps Caches
+        if (handle >= 0) hd_release(handle);
+        NSString *err = res[@"error"] ?: res[@"state"] ?: @"failed";
+        if ([err isEqualToString:@"no carrier"]) carrierMissing = YES;
+        [attempts addObject:[NSString stringWithFormat:@"photos: %@", err]];
     }
-    if (method) *method = [attempts componentsJoinedByString:@"; "];
-    DIAG(@"worse_query %@ failed: %@\n", path, [attempts componentsJoinedByString:@"; "]);
+
+    struct stat st;
+    if (lstat(target.fileSystemRepresentation, &st) == 0) {
+        NSDictionary *res = hd_grant(target);
+        int64_t handle = [res[@"handle"] longLongValue];
+        if ([res[@"ok"] boolValue] && handle >= 0 && grantOpens(target)) {
+            if (method) *method = [NSString stringWithFormat:@"hotd0g bookmark (%@)", res[@"tokenClass"] ?: @"?"];
+            return handle;
+        }
+        if (handle >= 0) hd_release(handle);
+        [attempts addObject:[NSString stringWithFormat:@"bookmark: %@", res[@"error"] ?: res[@"stage"] ?: @"failed"]];
+    }
+
+    BOOL isMobileRoot = [target isEqualToString:@"/private/var/mobile"] || [target hasPrefix:@"/private/var/mobile/"];
+    if (isMobileRoot && !carrierMissing) {
+        NSDictionary *res = hd_fid_grant(target);
+        int64_t handle = [res[@"handle"] longLongValue];
+        if ([res[@"ok"] boolValue] && handle >= 0 && grantOpens(target)) {
+            if (method) *method = [NSString stringWithFormat:@"hotd0g fid (%@)", res[@"tokenClass"] ?: @"?"];
+            return handle;
+        }
+        if (handle >= 0) hd_release(handle);
+        [attempts addObject:[NSString stringWithFormat:@"fid: %@", res[@"detail"] ?: res[@"stage"] ?: @"failed"]];
+    } else if (!isMobileRoot && !attempts.count) {
+        [attempts addObject:@"outside hotd0g scope"];
+    }
+
+    NSString *summary = [attempts componentsJoinedByString:@"; "];
+    if (method) *method = summary;
+    appendDiag([NSString stringWithFormat:@"hotd0g %@ failed: %@", target, summary]);
     return -1;
 }

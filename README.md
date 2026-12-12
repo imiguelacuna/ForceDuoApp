@@ -1,8 +1,8 @@
 # ForceDuoApp
 Force iPhone Duo's application use latest SDK to adaptive and supports iPhone Duo, normally it just fall back to iPad UI
 
-> [!WARNING]
-> worse_query got patched on 27.3 beta 2 so it won’t work anymore if you updated to 27.3b2. iOS 27.2.1 still safe!
+> [!NOTE]
+> Uses [hotd0g](https://github.com/lostfnm/hotd0g) (iOS 15.0 to 27.3 RC), replacing `worse_query`.
 
 # Story
 I actually do it myself on Genshin Impact by using this bug (worse_query) already for a while, [check this](https://x.com/Little_34306/status/2118348221147992214?a=jNEfqdbm-pyJBUv4170)!
@@ -15,6 +15,6 @@ Demo (Apple Store app now support iPhone Duo)!
 
 
 # Credit
-- [worse_query](https://github.com/forcequitOS/worse_query)
+- [hotd0g](https://github.com/lostfnm/hotd0g)
 - that reddit post guy
 - me

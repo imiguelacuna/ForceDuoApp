@@ -220,6 +220,22 @@ final class AppCatalog {
         await reload()
     }
 
+    func exportDiagnostics() async {
+        loading = true
+        defer { loading = false }
+        let result: Result<String, Error> = await Task.detached {
+            do { return .success(try FDEngine.shared.exportDiagnostics()) } catch { return .failure(error) }
+        }.value
+        engineLog = FDEngine.shared.lastLog
+        storePath = FDEngine.shared.storePath
+        switch result {
+        case .success(let report):
+            resultMessage = report
+        case .failure(let error):
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func persist() {
         defaults.set(Array(forced), forKey: "forced")
         defaults.set(try? JSONEncoder().encode(originals), forKey: "originals")

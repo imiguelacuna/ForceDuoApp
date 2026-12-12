@@ -25,7 +25,8 @@ struct ForceDuoApp: App {
             var method: NSString?
             let handle = FDGrantAccess(path, &method)
             let entries = (try? FileManager.default.contentsOfDirectory(atPath: path).count) ?? -1
-            let text = "group=\(FDResolvedAppGroup() ?? "nil") handle=\(handle) method=\(method ?? "-") entries=\(entries)\n" + FDLastGrantDiagnostic()
+            FDReleaseAccess(handle)
+            let text = "handle=\(handle) method=\(method ?? "-") entries=\(entries)\n" + FDLastGrantDiagnostic()
             FileHandle.standardError.write(Data(("FD_REPORT\n" + text + "\nEND_FD_REPORT\n").utf8))
             exit(0)
         }
@@ -116,8 +117,8 @@ struct Sidebar: View {
             }
             Section("Credits") {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: "worse_query").font(.subheadline.monospaced().weight(.semibold))
-                    Text("Sandbox extension PoC by Taj C (forcequit), licensed under GPL-3.0.")
+                    Text(verbatim: "hotd0g").font(.subheadline.monospaced().weight(.semibold))
+                    Text("Sandbox escape PoC by Simon Münch (lostfnm), licensed under GPL-3.0.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -219,7 +220,7 @@ struct AppListView: View {
                     Divider()
                     Button("Reload", systemImage: "arrow.clockwise") { Task { await catalog.reload() } }
                     Button("Export diagnostics", systemImage: "stethoscope") {
-                        Task.detached { _ = try? FDEngine.shared.exportDiagnostics() }
+                        Task { await catalog.exportDiagnostics() }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -346,7 +347,14 @@ struct ResultSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
             }
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Close") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Copy", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = message
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Close") { dismiss() } }
+            }
         }
         .presentationDetents([.medium, .large])
     }
@@ -363,5 +371,13 @@ struct LogView: View {
                 .padding()
         }
         .navigationTitle("Log")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Copy", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = catalog.engineLog
+                }
+                .disabled(catalog.engineLog.isEmpty)
+            }
+        }
     }
 }

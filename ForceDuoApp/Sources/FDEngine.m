@@ -1,5 +1,4 @@
 #import "FDEngine.h"
-#import "worse_query.h"
 #import "FDSandbox.h"
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -133,18 +132,193 @@ static BOOL storeTables(NSData *store, FDTables *tables, NSMutableString *log) {
     return YES;
 }
 
+static BOOL isUserPlaceholder(NSString *placeholder) {
+    if (![placeholder.lastPathComponent isEqualToString:@"SerializedPlaceholder.ipa"]) return NO;
+    NSString *parent = placeholder.stringByDeletingLastPathComponent;
+    return [parent.stringByDeletingLastPathComponent isEqualToString:@"/private/var/containers/Bundle/Application"] &&
+           [[NSUUID alloc] initWithUUIDString:parent.lastPathComponent] != nil;
+}
+
+static BOOL inferLayoutForSize(NSData *store, FDTables *tables, uint32_t size, FDLayout *out, NSMutableString *log) {
+    if (size < 0x200) return NO;
+    const uint8_t *bytes = store.bytes;
+    NSMutableArray<NSNumber *> *units = [NSMutableArray array];
+    for (NSNumber *entry in tables->bundles.allValues) {
+        NSUInteger unit = entry.unsignedIntegerValue;
+        if (fd_u32(bytes, unit + 4) == size && unit + 8 + size <= store.length) {
+            [units addObject:entry];
+        }
+    }
+    if (units.count < 3) return NO;
+
+    NSUInteger bestBundleOff = NSNotFound, bestBundleCount = 0;
+    NSUInteger bestPlaceholderOff = NSNotFound, bestPlaceholderCount = 0;
+    for (NSUInteger off = 0x80; off + 4 <= size; off += 4) {
+        NSUInteger bCount = 0, pCount = 0;
+        for (NSNumber *entry in units) {
+            NSUInteger body = entry.unsignedIntegerValue + 8;
+            NSString *text = fdRecordText(store, tables->strings, body, off);
+            if (!text.length) continue;
+            if ([text hasSuffix:@".app"] && [text rangeOfString:@"/"].location == NSNotFound) bCount++;
+            if (isUserPlaceholder(text)) pCount++;
+        }
+        if (bCount > bestBundleCount) { bestBundleCount = bCount; bestBundleOff = off; }
+        if (pCount > bestPlaceholderCount) { bestPlaceholderCount = pCount; bestPlaceholderOff = off; }
+    }
+    if (bestBundleOff == NSNotFound || bestPlaceholderOff == NSNotFound || bestPlaceholderCount < 3) {
+        [log appendFormat:@"Infer %u B failed: bundle=%lx(%lu) placeholder=%lx(%lu)\n",
+            size, (unsigned long)bestBundleOff, (unsigned long)bestBundleCount,
+            (unsigned long)bestPlaceholderOff, (unsigned long)bestPlaceholderCount];
+        return NO;
+    }
+
+    NSMutableArray<NSNumber *> *userUnits = [NSMutableArray array];
+    for (NSNumber *entry in units) {
+        NSUInteger body = entry.unsignedIntegerValue + 8;
+        NSString *bundleName = fdRecordText(store, tables->strings, body, bestBundleOff);
+        NSString *placeholder = fdRecordText(store, tables->strings, body, bestPlaceholderOff);
+        if ([bundleName hasSuffix:@".app"] && isUserPlaceholder(placeholder)) {
+            [userUnits addObject:entry];
+        }
+    }
+    if (userUnits.count < 3) {
+        [log appendFormat:@"Infer %u B failed: userUnits=%lu\n", size, (unsigned long)userUnits.count];
+        return NO;
+    }
+
+    NSUInteger idOff = NSNotFound, id2Off = NSNotFound, kindOff = NSNotFound;
+    NSUInteger bestIdCount = 0;
+    for (NSUInteger off1 = 0x04; off1 <= 0x30; off1 += 4) {
+        for (NSUInteger off2 = off1 + 4; off2 + 8 <= size && off2 <= 0x38; off2 += 4) {
+            NSUInteger count = 0;
+            for (NSNumber *entry in userUnits) {
+                NSUInteger body = entry.unsignedIntegerValue + 8;
+                uint32_t k1 = fd_u32(bytes, body + off1);
+                if (!k1 || fd_u32(bytes, body + off2) != k1 || fd_u32(bytes, body + off2 + 4) != 2) continue;
+                NSString *ident = fdRecordText(store, tables->strings, body, off1);
+                if (ident.length && [ident rangeOfString:@"."].location != NSNotFound) count++;
+            }
+            if (count > bestIdCount) {
+                bestIdCount = count;
+                idOff = off1;
+                id2Off = off2;
+                kindOff = off2 + 4;
+            }
+        }
+    }
+    if (idOff == NSNotFound || bestIdCount < 3) {
+        [log appendFormat:@"Infer %u B failed: idCount=%lu (userUnits=%lu)\n",
+            size, (unsigned long)bestIdCount, (unsigned long)userUnits.count];
+        return NO;
+    }
+
+    NSMutableArray<NSNumber *> *matchedUnits = [NSMutableArray array];
+    for (NSNumber *entry in userUnits) {
+        NSUInteger body = entry.unsignedIntegerValue + 8;
+        uint32_t k1 = fd_u32(bytes, body + idOff);
+        if (!k1 || fd_u32(bytes, body + id2Off) != k1 || fd_u32(bytes, body + kindOff) != 2) continue;
+        NSString *ident = fdRecordText(store, tables->strings, body, idOff);
+        if (ident.length && [ident rangeOfString:@"."].location != NSNotFound) [matchedUnits addObject:entry];
+    }
+
+    NSUInteger sdkOff = NSNotFound;
+    NSUInteger bestSdkCount = 0;
+    NSUInteger bestSdkDistance = NSUIntegerMax;
+    for (NSUInteger off = 0x30; off + 24 <= size && off <= 0x70; off += 4) {
+        NSUInteger count = 0;
+        for (NSNumber *entry in matchedUnits) {
+            NSUInteger body = entry.unsignedIntegerValue + 8;
+            uint64_t sdk[3];
+            memcpy(sdk, bytes + body + off, sizeof(sdk));
+            if (sdk[0] >= 1 && sdk[0] <= 35 && sdk[1] <= 99 && sdk[2] <= 99) count++;
+        }
+        NSUInteger dist = off > 0x48 ? off - 0x48 : 0x48 - off;
+        if (count > bestSdkCount || (count == bestSdkCount && count > 0 && dist < bestSdkDistance)) {
+            bestSdkCount = count;
+            bestSdkDistance = dist;
+            sdkOff = off;
+        }
+    }
+    if (sdkOff == NSNotFound || bestSdkCount < 3) {
+        [log appendFormat:@"Infer %u B failed: sdkCount=%lu (matched=%lu)\n",
+            size, (unsigned long)bestSdkCount, (unsigned long)matchedUnits.count];
+        return NO;
+    }
+
+    NSUInteger signerOff = 0x88;
+    NSUInteger bestSignerCount = 0;
+    for (NSUInteger off = sdkOff + 24; off + 4 <= bestBundleOff; off += 4) {
+        NSUInteger sCount = 0;
+        for (NSNumber *entry in userUnits) {
+            NSUInteger body = entry.unsignedIntegerValue + 8;
+            NSString *s = fdRecordText(store, tables->strings, body, off);
+            if ([s isEqualToString:@"Apple iPhone OS Application Signing"] ||
+                [s isEqualToString:@"TestFlight Beta Distribution"] ||
+                [s rangeOfString:@"Apple Development:"].location != NSNotFound ||
+                [s rangeOfString:@"iPhone Distribution:"].location != NSNotFound) {
+                sCount++;
+            }
+        }
+        if (sCount > bestSignerCount) {
+            bestSignerCount = sCount;
+            signerOff = off;
+        }
+    }
+
+    NSUInteger nameOff = 0x08;
+    NSUInteger bestNameCount = 0;
+    for (NSUInteger off = sdkOff + 24; off + 4 <= signerOff; off += 4) {
+        NSUInteger nCount = 0;
+        for (NSNumber *entry in userUnits) {
+            NSUInteger body = entry.unsignedIntegerValue + 8;
+            NSString *s = fdRecordText(store, tables->strings, body, off);
+            if (s.length && [s rangeOfString:@"/"].location == NSNotFound && ![s hasSuffix:@".app"]) {
+                nCount++;
+            }
+        }
+        if (nCount > bestNameCount) {
+            bestNameCount = nCount;
+            nameOff = off;
+        }
+    }
+
+    *out = (FDLayout){size, idOff, id2Off, kindOff, sdkOff, nameOff, 0x08, signerOff, bestBundleOff, bestPlaceholderOff};
+    [log appendFormat:@"Inferred layout (%u B): id=0x%lx id2=0x%lx kind=0x%lx sdk=0x%lx name=0x%lx signer=0x%lx bundle=0x%lx placeholder=0x%lx\n",
+        size, (unsigned long)idOff, (unsigned long)id2Off, (unsigned long)kindOff, (unsigned long)sdkOff,
+        (unsigned long)nameOff, (unsigned long)signerOff, (unsigned long)bestBundleOff, (unsigned long)bestPlaceholderOff];
+    return YES;
+}
+
 static NSArray<FDAppRecord *> *parseApps(NSData *store, NSMutableString *log) {
     FDTables tables;
     if (!storeTables(store, &tables, log)) return nil;
     const uint8_t *bytes = store.bytes;
+    NSCountedSet *sizes = [NSCountedSet set];
+    for (NSNumber *entry in tables.bundles.allValues) {
+        [sizes addObject:@(fd_u32(bytes, entry.unsignedIntegerValue + 4))];
+    }
+
+    FDLayout inferred = {0};
+    BOOL hasInferred = NO;
+    NSArray *sortedSizes = [sizes.allObjects sortedArrayUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        return [@([sizes countForObject:b]) compare:@([sizes countForObject:a])];
+    }];
+    for (NSNumber *sz in sortedSizes) {
+        uint32_t s = sz.unsignedIntValue;
+        if (layoutForSize(s)) break;
+        if (inferLayoutForSize(store, &tables, s, &inferred, log)) {
+            hasInferred = YES;
+            break;
+        }
+    }
+
     NSMutableSet *seen = [NSMutableSet set];
     NSMutableArray *apps = [NSMutableArray array];
-    NSCountedSet *sizes = [NSCountedSet set];
     for (NSNumber *entry in tables.bundles.allValues) {
         NSUInteger unit = entry.unsignedIntegerValue;
         uint32_t size = fd_u32(bytes, unit + 4);
-        [sizes addObject:@(size)];
         const FDLayout *L = layoutForSize(size);
+        if (!L && hasInferred && size == inferred.size) L = &inferred;
         if (!L) continue;
         NSUInteger body = unit + 8;
         uint32_t key = fd_u32(bytes, body + L->identifier);
@@ -153,11 +327,8 @@ static NSArray<FDAppRecord *> *parseApps(NSData *store, NSMutableString *log) {
         if (!identifier.length || [identifier hasSuffix:@".xctrunner"]) continue;
         NSString *bundleName = fdRecordText(store, tables.strings, body, L->bundleName);
         NSString *placeholder = fdRecordText(store, tables.strings, body, L->placeholder);
+        if (![bundleName hasSuffix:@".app"] || !isUserPlaceholder(placeholder)) continue;
         NSString *parent = placeholder.stringByDeletingLastPathComponent;
-        if (![bundleName hasSuffix:@".app"] ||
-            ![placeholder.lastPathComponent isEqualToString:@"SerializedPlaceholder.ipa"] ||
-            ![parent.stringByDeletingLastPathComponent isEqualToString:@"/private/var/containers/Bundle/Application"] ||
-            ![[NSUUID alloc] initWithUUIDString:parent.lastPathComponent]) continue;
         if ([seen containsObject:identifier]) {
             [log appendFormat:@"Duplicate record for %@; refusing ambiguous store.\n", identifier];
             return nil;
@@ -355,7 +526,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
 - (void)close {
     if (self.dir >= 0) close(self.dir);
     self.dir = -1;
-    worse_query_release(self.token);
+    FDReleaseAccess(self.token);
     self.token = -1;
 }
 - (NSString *)storePath { return [self.directory stringByAppendingPathComponent:self.storeName]; }
@@ -405,7 +576,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
     int dir = open(directory.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir < 0) {
         if (!quiet) [_log appendFormat:@"    open dir errno %d\n", errno];
-        worse_query_release(token);
+        FDReleaseAccess(token);
         return nil;
     }
     NSArray *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory error:nil];
@@ -423,7 +594,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
     }
     if (!best) {
         close(dir);
-        worse_query_release(token);
+        FDReleaseAccess(token);
         return nil;
     }
     FDAccess *access = [FDAccess new];
@@ -435,12 +606,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
 }
 
 - (FDAccess *)openStoreAccess:(NSError **)error {
-    [_log appendFormat:@"App Groups entitled: %@ → using %@\n",
-        [FDEntitledAppGroups() componentsJoinedByString:@", "] ?: @"-", FDResolvedAppGroup() ?: @"(none)"];
-    if (!FDResolvedAppGroup()) {
-        if (error) *error = fdError(NSLocalizedString(@"This copy of Force Duo was signed without an App Group, so it cannot reach the LaunchServices cache. Re-sign it with App Groups enabled (AltStore/SideStore do this automatically; in Sideloadly keep the app's entitlements).", nil));
-        return nil;
-    }
+    [_log appendString:@"Sandbox escape: hotd0g\n"];
     NSMutableOrderedSet<NSString *> *candidates = [NSMutableOrderedSet orderedSet];
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:kStoreDirKey];
     if (saved) [candidates addObject:saved];
@@ -466,7 +632,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
         int64_t token = FDGrantAccess(root, NULL);
         NSError *listError = nil;
         NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:&listError];
-        worse_query_release(token);
+        FDReleaseAccess(token);
         [_log appendFormat:@"Root %@: token %lld, %lu entries, error %ld\n", root, token,
             (unsigned long)names.count, (long)listError.code];
         for (NSString *name in names) {
@@ -495,6 +661,8 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
     } else {
         message = NSLocalizedString(@"Could not locate the LaunchServices cache on this device.", nil);
     }
+    NSString *diag = FDLastGrantDiagnostic();
+    if (diag.length) [_log appendFormat:@"hotd0g diagnostics:\n%@", diag];
     if (error) *error = fdError(message);
     return nil;
 }
