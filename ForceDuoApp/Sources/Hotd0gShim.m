@@ -899,6 +899,16 @@ static BOOL FPCarrier(NSData **outBM, NSString **outBlob, NSString **outDomain) 
             }
         }
         if (grantHandle >= 0) hd_release(grantHandle);
+        if (!foundBM) {
+            NSString *e = nil;
+            NSData *localBM = BookmarkFor(NSHomeDirectory(), &e);
+            if (localBM.length) {
+                foundBM = localBM;
+                foundBlob = @"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+                foundDom = @"";
+                L(@"FPCarrier: Mobile Documents unavailable, using local bookmark fallback");
+            }
+        }
         if (foundBM) {
             bm = foundBM;
             blob = foundBlob;
